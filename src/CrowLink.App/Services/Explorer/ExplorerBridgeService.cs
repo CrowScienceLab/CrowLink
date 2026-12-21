@@ -75,6 +75,8 @@ public sealed class ExplorerBridgeService : IAsyncDisposable
         IEnumerable<string> paths,
         CancellationToken cancellationToken = default)
     {
+        if (connection.Device.LinkName.StartsWith("Bluetooth", StringComparison.Ordinal))
+            throw new InvalidOperationException("Quick은 LAN 또는 Wi-Fi Direct 연결에서 사용하세요.");
         if (!_settings.EnableQuickTransfer || IsControlPeer?.Invoke(connection.Device.Id) != true)
             throw new InvalidOperationException("양쪽 PC에서 입력 공유와 신속 전송을 먼저 켜세요.");
         var normalized = paths
@@ -155,6 +157,9 @@ public sealed class ExplorerBridgeService : IAsyncDisposable
 
     private async Task OnMessageReceivedAsync(PeerMessageEventArgs args)
     {
+        if (args.Connection.Device.LinkName.StartsWith("Bluetooth", StringComparison.Ordinal) &&
+            args.Message.Type == MessageType.ExplorerDragOffer)
+            throw new InvalidDataException("Quick requires LAN or Wi-Fi Direct.");
         switch (args.Message.Type)
         {
             case MessageType.ExplorerDragOffer:

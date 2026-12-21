@@ -124,8 +124,40 @@ public sealed class ConnectionService : IAsyncDisposable
     }
 
     private async Task HandleIncomingAsync(TcpClient client, CancellationToken cancellationToken)
+        => await HandleIncomingStreamAsync(client.GetStream(), client,
+            ((IPEndPoint?)client.Client.RemoteEndPoint)?.Address ?? IPAddress.None, "LAN", cancellationToken).ConfigureAwait(false);
+
+    internal async Task<PeerConnection> ConnectStreamAsync(Stream stream, IDisposable owner, IPAddress address,
+        string link, CancellationToken token)
     {
-        var protocol = new ProtocolSerializer(client.GetStream());
+        var protocol = new ProtocolSerializer(stream);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token, _lifetimeCts.Token);
+        timeout.CancelAfter(HandshakeTimeout);
+        try
+        {
+            await protocol.WriteJsonAsync(MessageType.Hello, CreateHello(), timeout.Token).ConfigureAwait(false);
+            var frame = await protocol.ReadAsync(timeout.Token).ConfigureAwait(false);
+            EnsureType(frame, MessageType.Hello);
+            var hello = ProtocolSerializer.Deserialize<HelloMessage>(frame);
+            ValidateHello(hello);
+            if (hello.DeviceId == _settings.DeviceId) throw new InvalidDataException("자기 자신에게 연결할 수 없습니다.");
+            await protocol.WriteJsonAsync(MessageType.PairRequest,
+                new PairRequestMessage(_settings.DeviceId, _settings.DeviceName), timeout.Token).ConfigureAwait(false);
+            var response = await protocol.ReadAsync(timeout.Token).ConfigureAwait(false);
+            if (response.Type == MessageType.PairReject) throw new UnauthorizedAccessException("상대 PC가 연결을 거절했습니다.");
+            EnsureType(response, MessageType.PairAccept);
+            if (ProtocolSerializer.Deserialize<PairResponseMessage>(response).DeviceId != hello.DeviceId)
+                throw new InvalidDataException("연결 기기 식별자가 일치하지 않습니다.");
+            await _pairing.TrustAsync(hello.DeviceId).ConfigureAwait(false);
+            var device = new DeviceInfo(hello.DeviceId, hello.DeviceName, address, 0, DateTimeOffset.UtcNow) { LinkName = link };
+            return Register(new PeerConnection(device, owner, protocol));
+        }
+        catch { await protocol.DisposeAsync().ConfigureAwait(false); owner.Dispose(); throw; }
+    }
+
+    internal async Task HandleIncomingStreamAsync(Stream stream, IDisposable client, IPAddress address, string link, CancellationToken cancellationToken)
+    {
+        var protocol = new ProtocolSerializer(stream);
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetimeCts.Token);
         timeoutCts.CancelAfter(HandshakeTimeout);
         var ownsConnection = true;
@@ -146,9 +178,8 @@ public sealed class ConnectionService : IAsyncDisposable
                 throw new InvalidDataException("Pair request identity does not match HELLO.");
             }
 
-            var endpoint = (IPEndPoint?)client.Client.RemoteEndPoint;
             var approved = await _pairing.RequestApprovalAsync(
-                new PairingRequest(hello.DeviceId, hello.DeviceName, endpoint?.Address.ToString() ?? "unknown")).ConfigureAwait(false);
+                new PairingRequest(hello.DeviceId, hello.DeviceName, $"{link} · {address}")).ConfigureAwait(false);
 
             if (!approved)
             {
@@ -167,12 +198,15 @@ public sealed class ConnectionService : IAsyncDisposable
             var device = new DeviceInfo(
                 hello.DeviceId,
                 hello.DeviceName,
-                endpoint?.Address ?? IPAddress.None,
+                address,
                 0,
-                DateTimeOffset.UtcNow);
+                DateTimeOffset.UtcNow) { LinkName = link.StartsWith("Bluetooth", StringComparison.Ordinal) ? "Bluetooth" : link };
             var connection = new PeerConnection(device, client, protocol);
             ownsConnection = false;
-            Register(connection);
+            var registered = Register(connection);
+            if (link != "LAN" && ReferenceEquals(registered, connection) &&
+                _receiveTasks.TryGetValue(connection.Device.Id, out var receiving))
+                await receiving.ConfigureAwait(false);
         }
         finally
         {
@@ -247,14 +281,13 @@ public sealed class ConnectionService : IAsyncDisposable
         }
         finally
         {
-            if (_connections.TryRemove(connection.Device.Id, out _))
+            if (_connections.TryRemove(new KeyValuePair<Guid, PeerConnection>(connection.Device.Id, connection)))
             {
                 connection.Device.State = ConnectionState.Offline;
                 DeviceDisconnected?.Invoke(this, connection.Device);
-                await connection.DisposeAsync().ConfigureAwait(false);
+                _receiveTasks.TryRemove(connection.Device.Id, out _);
             }
-
-            _receiveTasks.TryRemove(connection.Device.Id, out _);
+            await connection.DisposeAsync().ConfigureAwait(false);
         }
     }
 

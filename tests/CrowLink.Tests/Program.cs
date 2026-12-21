@@ -25,14 +25,30 @@ using CrowLink.Utilities;
 using CrowLink.ViewModels;
 using CrowLink.Views;
 
+if (args is ["--pan-probe" or "--pan-settings-probe"])
+{
+    Console.WriteLine(await WindowsPanConnection.RequestAsync(args[0] == "--pan-probe" ? PanAction.InspectMenu : PanAction.InspectSettings, CancellationToken.None));
+    return 0;
+}
+if (args.Length == 2 && args[0] == "--cache-crash-child") { await MobileCacheRegression.CrashChildAsync(args[1]); return 0; }
 var tests = new (string Name, Func<Task> Run)[]
 {
+    ("Slow transfer remains active", MobileChatRegression.SlowAsync),
+    ("Rejected images preserve quota", MobileChatRegression.QuotaAsync),
+    ("Completed files survive cleanup", MobileChatRegression.PreserveAsync),
+    ("2.01 picker recovery, token revocation and background expiry", MobilePickerRegression.RunAsync),
+    ("2.01 unsaved receive cache removed on process crash", MobileCacheRegression.RunAsync),
+    ("2.01 fragmented photo upload keeps connection", MobileChatRegression.FragmentedPhotoAsync),
+    ("2.01 WebSocket continuation and framing safeguards", MobileWebSocketRegression.RunAsync),
+    ("2.01 chat acceptance, binary integrity and session isolation", MobileChatRegression.RunAsync),
+    ("2.01 PC disconnect cleans pending chat transfers", MobileChatRegression.ExplicitDisconnectAsync),
     ("Protocol framing round trip", ProtocolRoundTripAsync),
     ("TCP clipboard and control regression", ConnectionRegression.RunAsync),
     ("System name and explicit alias", ConnectionRegression.SettingsNameAsync),
     ("Large mobile content framing", ConnectionRegression.LargeWebSocketFrameAsync),
     ("1.8 quick-transfer policy and edge behavior", Regression18.PolicyAsync),
     ("File chunk round trip", FileChunkRoundTripAsync),
+    ("File ownership and receipt approval", SecurityRegression.FileOwnershipAsync),
     ("Path traversal rejection", PathTraversalRejectionAsync),
     ("Duplicate file naming", DuplicateNamingAsync),
     ("Progress binding is one-way", ProgressBindingIsOneWayAsync),
@@ -51,8 +67,14 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Mouse boundary transitions", MouseBoundaryTransitionsAsync),
     ("Per-monitor DPI manifest", PerMonitorDpiManifestAsync),
     ("Pending list stays in drop area", PendingListStaysInDropAreaAsync),
+    ("Channel-specific updates and verified installer", UpdateRegression.RunAsync),
     ("Feature navigation uses SVG paths", FeatureNavigationUsesSvgPathsAsync),
     ("Mobile pointer math and network policy", MobilePointerMathAndNetworkPolicyAsync),
+    ("Single instance restores primary", AppInstanceAsync),
+    ("PAN address changes refresh QR and clear stale routes", PanAddressChangeAsync),
+    ("PAN release only for managed and unchanged network", PanReleaseAsync),
+    ("PAN menu selection and saved network", PanMenuAsync),
+    ("Wi-Fi and Bluetooth PAN address separation", MobileNetworksAsync),
     ("Mobile QR structure", MobileQrStructureAsync),
     ("Mobile web server and pairing", MobileWebServerAndPairingAsync),
     ("Transfer item renders in WPF", TransferItemRendersInWpfAsync),
@@ -113,6 +135,8 @@ static Task PathTraversalRejectionAsync()
     var root = Path.Combine(Path.GetTempPath(), "CrowLinkPathTest");
     AssertThrows<InvalidDataException>(() => PathSecurity.GetSafeDestination(root, "..\\outside.txt"));
     AssertThrows<InvalidDataException>(() => PathSecurity.GetSafeDestination(root, "C:\\Windows\\System32\\file.txt"));
+    foreach (var unsafeName in new[] { "file.txt:payload", "CON.txt", "LPT1.pdf", "folder\\NUL", "trailing. ", "folder\\..\\file.txt" })
+        AssertThrows<InvalidDataException>(() => PathSecurity.GetSafeDestination(root, unsafeName));
     var valid = PathSecurity.GetSafeDestination(root, "folder\\file.txt");
     Assert(valid.StartsWith(Path.GetFullPath(root), StringComparison.OrdinalIgnoreCase), "Valid path left receive root.");
     return Task.CompletedTask;
@@ -405,7 +429,34 @@ static async Task FeatureNavigationUsesSvgPathsAsync()
 {
     var xamlPath = Path.Combine(AppContext.BaseDirectory, "Fixtures", "MainWindow.xaml");
     var xaml = await File.ReadAllTextAsync(xamlPath);
-    Assert(xaml.Contains("Title=\"{x:Static app:AppIdentity.Title}\"", StringComparison.Ordinal) && CrowLink.AppIdentity.Version.ToString(3) == "1.8.2", "The window must use the shared app version.");
+    Assert(xaml.Contains("Title=\"{x:Static app:AppIdentity.Title}\"", StringComparison.Ordinal) && CrowLink.AppIdentity.Version.ToString(3) == "2.5.0", "The window must use the shared numeric app version.");
+    Assert(CrowLink.AppIdentity.DisplayVersion == "2.5" && CrowLink.AppIdentity.Title == "CrowLink 2.5", "The user-facing version must be 2.5.");
+    Assert(CrowLink.Services.Updates.UpdateService.ShouldPromptAtStartup(new(
+        CrowLink.Services.Updates.UpdateCheckState.UpdateAvailable,
+        new Version(1, 8, 2),
+        new Version(1, 8, 3),
+        "https://example.invalid/release",
+        null)), "A newer release must trigger the startup update prompt.");
+    Assert(!CrowLink.Services.Updates.UpdateService.ShouldPromptAtStartup(new(
+        CrowLink.Services.Updates.UpdateCheckState.Current,
+        new Version(1, 8, 2),
+        new Version(1, 8, 2),
+        "https://example.invalid/release",
+        null)), "The current release must not trigger the startup update prompt.");
+    Assert(CrowLink.Services.Updates.UpdateService.GetDownloadUrl(new(
+        CrowLink.Services.Updates.UpdateCheckState.UpdateAvailable,
+        new Version(1, 8, 2),
+        new Version(1, 9, 0),
+        "https://example.invalid/release",
+        "https://github.com/CrowScienceLab/CrowLink/releases/download/v1.9.0/CrowLink-1.9.0-Setup-win-x64.exe")).EndsWith("-Setup-win-x64.exe", StringComparison.Ordinal),
+        "Approved updates must open the shared Windows installer URL directly.");
+    Assert(CrowLink.Services.Updates.UpdateService.ParseVersion("v1.8.2m") == new Version(1, 8, 2), "Legacy m tags must be parsed.");
+    Assert(!CrowLink.Services.Updates.UpdateService.IsPackagedInstallation, "The desktop regression runner must use the unpackaged update channel.");
+    Assert(!CrowLink.Services.Updates.UpdateService.ShouldPromptAtStartup(new(
+        CrowLink.Services.Updates.UpdateCheckState.StoreManaged, new Version(1, 9, 0), new Version(2, 0, 0), "", null)),
+        "Store-managed installs must not offer a standalone EXE update.");
+    foreach (var unsafeUrl in new[] { "file:///C:/Windows/System32/cmd.exe", "http://github.com/CrowScienceLab/CrowLink/releases/latest", "https://github.com.evil.invalid/CrowScienceLab/CrowLink/releases/latest", "https://github.com/other/project/releases/latest", "https://user@github.com/CrowScienceLab/CrowLink/releases/latest" })
+        Assert(!CrowLink.Services.Updates.UpdateService.IsTrustedReleaseUrl(unsafeUrl), "Untrusted update URL was accepted.");
     Assert(CrowLink.Services.Updates.UpdateService.IsWindowsInstallerAsset("CrowLink-1.8.2-Setup-win-x64.exe"), "The shared Windows installer must be selected.");
     Assert(!CrowLink.Services.Updates.UpdateService.IsWindowsInstallerAsset("CrowLink-1.8.2-Setup-win-arm64.exe"), "ARM-specific installers must not be selected or published.");
     Assert(xaml.Contains("Text=\"{x:Static app:AppIdentity.Title}\"", StringComparison.Ordinal), "The header must use the shared app version.");
@@ -442,6 +493,14 @@ static async Task FeatureNavigationUsesSvgPathsAsync()
     Assert(xaml.Contains("MonitorItem_MouseMove", StringComparison.Ordinal), "Monitor groups must be draggable.");
     Assert(xaml.Contains("Command=\"{Binding ShowConnectCommand}\"", StringComparison.Ordinal), "Connect navigation icon is missing.");
     Assert(xaml.Contains("Command=\"{Binding ShowExplorerCommand}\"", StringComparison.Ordinal), "Explorer navigation icon is missing.");
+    Assert(xaml.Contains("휴대폰 메뉴에서 자동 시작", StringComparison.Ordinal), "Mobile page must explain automatic server startup.");
+    Assert(xaml.Contains("Text=\"{Binding QrHint}\"", StringComparison.Ordinal), "Mobile QR area must never render as an unexplained blank panel.");
+    var viewModelPath = Path.Combine(AppContext.BaseDirectory, "Fixtures", "MainViewModel.cs");
+    var viewModelSource = await File.ReadAllTextAsync(viewModelPath);
+    Assert(viewModelSource.Contains("ShowMobileCommand = new AsyncRelayCommand(ShowMobileAsync);", StringComparison.Ordinal) &&
+           viewModelSource.Contains("private async Task ShowMobileAsync()", StringComparison.Ordinal) &&
+           viewModelSource.Contains("await _host.MobileTouchpad.StartAsync()", StringComparison.Ordinal),
+        "Mobile navigation must start the server automatically before presenting its QR code.");
     Assert(xaml.Contains("Command=\"{Binding ShowMobileCommand}\"", StringComparison.Ordinal), "Mobile navigation icon is missing.");
     Assert(xaml.Count(character => character == '<') > 20 && xaml.Contains("<Path Stroke=", StringComparison.Ordinal), "SVG path geometry icons are missing.");
     Assert(xaml.Contains("Visibility=\"{Binding ConnectVisibility}\"", StringComparison.Ordinal) &&
@@ -459,6 +518,125 @@ static Task MobilePointerMathAndNetworkPolicyAsync()
     Assert(MobileTouchpadService.IsPrivateOrLocal(IPAddress.Parse("192.168.1.30")), "Private IPv4 must be accepted.");
     Assert(MobileTouchpadService.IsPrivateOrLocal(IPAddress.Loopback), "Loopback must be accepted for diagnostics.");
     Assert(!MobileTouchpadService.IsPrivateOrLocal(IPAddress.Parse("8.8.8.8")), "Public IPv4 must be rejected by local-only mode.");
+    return Task.CompletedTask;
+}
+
+static async Task AppInstanceAsync()
+{
+    var name = @"Local\CrowLink.Tests." + Guid.NewGuid().ToString("N");
+    var restored = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    using var primary = new AppInstance(() => restored.TrySetResult(), name);
+    using var secondary = new AppInstance(() => { }, name);
+    Assert(primary.IsPrimary && !secondary.IsPrimary, "Only the first application should start services");
+    await restored.Task.WaitAsync(TimeSpan.FromSeconds(3));
+}
+
+static async Task PanAddressChangeAsync()
+{
+    var first = new MobileAddress(IPAddress.Parse("10.20.30.41"), true, true, true, 1000000);
+    var second = first with { Ip = IPAddress.Parse("192.168.57.42") };
+    var lan = first with { Ip = IPAddress.Parse("192.168.1.3"), IsPan = false };
+    MobileAddress[] current = [first, lan];
+    await using var log = new LogService();
+    await using var service = new MobileTouchpadService(new AppSettings { PreferBluetoothPan = true }, log)
+        { ReadAddresses = () => current };
+    service.RefreshAddresses();
+    Assert(service.MobileUrl == "http://10.20.30.41:45102/mobile", "Initial PAN address incorrect");
+    var code = service.PairingCode;
+    service.RefreshAddresses();
+    Assert(code == service.PairingCode, "Stable PAN should not rotate credentials");
+    current = [lan];
+    service.RefreshAddresses();
+    Assert(service.MobileUrl is null && service.UsePan, "Lost PAN must clear the QR without switching to LAN");
+    current = [second, lan];
+    service.RefreshAddresses();
+    Assert(service.MobileUrl == "http://192.168.57.42:45102/mobile", "New PAN route not selected");
+    current = [first];
+    service.RefreshAddresses();
+    Assert(service.MobileUrl == "http://10.20.30.41:45102/mobile", "Direct DHCP replacement not detected");
+}
+
+static async Task PanReleaseAsync()
+{
+    var id = Guid.NewGuid();
+    Assert(PanSettingsDialog.IsLeave("연결 끊기", $"{id:B}_Button", id) &&
+        !PanSettingsDialog.IsLeave("장치 제거", $"{id:B}_Button", id) &&
+        !PanSettingsDialog.IsLeave("Disconnect", $"{Guid.NewGuid():B}_Button", id), "PAN leave must match the device");
+    Assert(WindowsPanConnection.IsDisconnect(WindowsPanConnection.Normalize("장치 네트워크에서 연결 끊기(&D)")) &&
+        !WindowsPanConnection.IsDisconnect("disconnect"), "Only the PAN shell command may disconnect");
+    await using var log = new LogService();
+    foreach (var mode in new[] { "existing", "joined", "changed", "pending", "browser", "radio", "manual" })
+    {
+        var pan = new MobileAddress(IPAddress.Parse("10.20.30.41"), true, true, true, 1000000);
+        MobileAddress[] current = mode == "pending" ? [] : [pan];
+        var leaves = 0;
+        await using var service = new MobileTouchpadService(new AppSettings { MobileTouchpadPort = 0 }, log, loopbackOnly: true)
+        {
+            ReadAddresses = () => current,
+            PanCloseGrace = TimeSpan.FromMilliseconds(50),
+            LeavePan = _ => { leaves++; current = []; return Task.FromResult(PanResult.Requested); }
+        };
+        await service.StartAsync();
+        service.SelectNetwork(true);
+        if (mode is not ("existing" or "manual")) service.PanJoinRequested();
+        if (mode == "manual") await service.DisconnectPanAsync();
+        if (mode == "pending") { current = [pan]; service.RefreshAddresses(); }
+        if (mode == "changed") current = [pan with { Ip = IPAddress.Parse("10.20.30.42") }];
+        if (mode is "browser" or "radio")
+        {
+            var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            service.AutoStopped += (_, _) => stopped.TrySetResult();
+            var check = service.CheckClosedBrowserAsync(CancellationToken.None);
+            if (mode == "radio") current = [];
+            await check;
+            if (mode == "browser") await stopped.Task.WaitAsync(TimeSpan.FromSeconds(4));
+            else { await Task.Delay(350); Assert(service.IsRunning, "Radio drop prevented PAN retry"); }
+        }
+        await Task.WhenAll(service.StopAsync(), service.StopAsync());
+        Assert(leaves == (mode is "joined" or "pending" or "browser" or "manual" ? 1 : 0), $"Incorrect PAN leave for {mode}");
+    }
+}
+
+static async Task PanMenuAsync()
+{
+    foreach (var label in new[] { "연결에 사용할 장치(&C)", "Connect &using" })
+        Assert(WindowsPanConnection.IsConnectMenu(WindowsPanConnection.Normalize(label)), "Missing PAN submenu");
+    foreach (var label in new[] { "액세스 지점(&A)", "액세스 포인트(&A)", "&Access point" })
+        Assert(WindowsPanConnection.IsAccessPoint(WindowsPanConnection.Normalize(label)), "Missing NAP command");
+    foreach (var label in new[] { "직접 연결(&D)", "Direct connection", "Disconnect", "Remove device", "Access point 2", "" })
+        Assert(!WindowsPanConnection.IsAccessPoint(WindowsPanConnection.Normalize(label)), "Unsafe command accepted");
+
+    var id = Guid.NewGuid();
+    Assert(PanSettingsDialog.IsJoin("참가", $"{id:B}_Button", id), "Expected Korean PAN join action");
+    Assert(!PanSettingsDialog.IsJoin("장치 제거", $"{id:B}_Button", id) &&
+        !PanSettingsDialog.IsJoin("Join", $"{Guid.NewGuid():B}_Button", id), "Wrong device or command");
+    Assert(PanSettingsDialog.CanConnect("액세스 지점", "연결") && PanSettingsDialog.CanConnect("Access point", "Connect") &&
+        !PanSettingsDialog.CanConnect("직접 연결", "연결") && !PanSettingsDialog.CanConnect("Access point", "Disconnect") &&
+        !PanSettingsDialog.CanConnect("", "연결"), "Only a confirmed access point can connect");
+    var path = Path.Combine(AppContext.BaseDirectory, "pan-" + Guid.NewGuid().ToString("N"), "settings.json");
+    var settings = new SettingsService(path);
+    settings.Current.PreferBluetoothPan = true;
+    await settings.SaveAsync();
+    var saved = await new SettingsService(path).LoadAsync();
+    await using var log = new LogService();
+    await using var server = new MobileTouchpadService(saved, log);
+    Assert(server.UsePan && !server.IsRunning, "Restore mode without overriding a stopped server");
+    using var cancelled = new CancellationTokenSource();
+    cancelled.Cancel();
+    try { await WindowsPanConnection.RequestAsync(PanAction.InspectMenu, cancelled.Token); throw new Exception("Cancelled discovery ran"); }
+    catch (OperationCanceledException) { }
+}
+
+static Task MobileNetworksAsync()
+{
+    var wifi = new MobileAddress(IPAddress.Parse("192.168.1.20"), false, true, true, 200000000);
+    var pan = new MobileAddress(IPAddress.Parse("192.168.44.2"), true, true, true, 1000000);
+    Assert(MobileAddress.IsBluetooth("Bluetooth Device (Personal Area Network)") &&
+        MobileAddress.IsBluetooth("블루투스 장치") && !MobileAddress.IsBluetooth("Intel Wi-Fi"), "Windows PAN classification");
+    Assert(MobileAddress.Select([wifi, pan], true)!.Equals(pan.Ip), "Wi-Fi must not win in PAN mode");
+    Assert(MobileAddress.Select([pan, wifi], false)!.Equals(wifi.Ip), "PAN must not appear in LAN mode");
+    Assert(MobileAddress.Select([wifi], true) is null && MobileAddress.Select([pan], false) is null, "Incorrect fallback");
+    Assert(MobileAddress.Select([pan with { Ip = IPAddress.Parse("169.254.2.1") }], true) is null, "PAN DHCP pending");
     return Task.CompletedTask;
 }
 
@@ -483,6 +661,7 @@ static async Task MobileWebServerAndPairingAsync()
         DeviceName = "CROW-TEST",
         MobileTouchpadPort = port,
         MobileLocalNetworkOnly = false,
+        ReceiveFolder = Path.Combine(AppContext.BaseDirectory, "mobile-network-" + Guid.NewGuid().ToString("N")),
     };
     await using var log = new LogService();
     await using var service = new MobileTouchpadService(settings, log);
@@ -491,9 +670,16 @@ static async Task MobileWebServerAndPairingAsync()
     await service.StartAsync();
 
     using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+    service.SelectNetwork(true);
+    using var panBlocked = await http.GetAsync($"http://127.0.0.1:{port}/mobile");
+    Assert(!await MainViewModel.CheckMobileServerAsync($"http://127.0.0.1:{port}/mobile"), "Wrong interface cannot pass the server check");
+    Assert(panBlocked.StatusCode == HttpStatusCode.Forbidden, "PAN must reject connections using non-PAN addresses");
+    service.SelectNetwork(false);
+    Assert(await MainViewModel.CheckMobileServerAsync($"http://127.0.0.1:{port}/mobile"), "Mobile server health endpoint must respond");
     var html = await http.GetStringAsync($"http://127.0.0.1:{port}/mobile");
-    Assert(html.Contains("CrowLink 1.8", StringComparison.Ordinal) && html.Contains("TOUCHPAD", StringComparison.Ordinal), "Mobile web touchpad page was not served.");
+    Assert(html.Contains(CrowLink.AppIdentity.Title, StringComparison.Ordinal) && html.Contains("TOUCHPAD", StringComparison.Ordinal), "Mobile web touchpad page was not served.");
     Assert(html.Contains("requestAnimationFrame", StringComparison.Ordinal), "Mobile move coalescing is missing.");
+    Assert(!html.Contains("__LIFECYCLE_SCRIPT__", StringComparison.Ordinal) && !html.Contains("__CROWLINK_VERSION__", StringComparison.Ordinal), "Mobile template modules were not expanded.");
     Assert(html.Contains("inputmode=\"numeric\"", StringComparison.Ordinal) &&
            html.IndexOf("<section id=\"pair\"", StringComparison.Ordinal) > html.IndexOf("</main>", StringComparison.Ordinal),
         "Pairing input must be outside the gesture pad so one tap can focus it.");
@@ -502,6 +688,14 @@ static async Task MobileWebServerAndPairingAsync()
         "Fullscreen, pen mode, or mobile session controls are missing.");
 
     using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    using (var crossOriginSocket = new ClientWebSocket())
+    {
+        crossOriginSocket.Options.SetRequestHeader("Origin", "http://untrusted.invalid");
+        var blocked = false;
+        try { await crossOriginSocket.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/ws"), timeout.Token); }
+        catch (WebSocketException) { blocked = true; }
+        Assert(blocked && !service.HasActiveSession, "Cross-origin mobile WebSocket was accepted.");
+    }
     using (var rejectedSocket = new ClientWebSocket())
     {
         await rejectedSocket.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/ws"), timeout.Token);
@@ -515,6 +709,7 @@ static async Task MobileWebServerAndPairingAsync()
     }
 
     using var socket = new ClientWebSocket();
+    socket.Options.SetRequestHeader("Origin", $"http://127.0.0.1:{port}");
     await socket.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/ws"), timeout.Token);
     var hello = JsonSerializer.SerializeToUtf8Bytes(new { type = "hello", code = service.PairingCode, name = "TEST PHONE" });
     await socket.SendAsync(hello, WebSocketMessageType.Text, true, timeout.Token);
@@ -526,6 +721,9 @@ static async Task MobileWebServerAndPairingAsync()
         "Approved mobile client did not receive monitor and sensitivity settings.");
     Assert(service.HasActiveSession && service.Session?.DeviceName == "TEST PHONE", "Approved mobile session was not registered.");
     await Regression181.CheckMobileExchangeAsync(service, socket, timeout.Token);
+    service.SelectNetwork(true);
+    Assert(!service.UsePan, "Active session must prevent switching networks");
+    await MobileChatRegression.NetworkAsync(service, socket, timeout.Token);
     await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "test complete", timeout.Token);
     for (var attempt = 0; attempt < 40 && service.IsRunning; attempt++)
     {
@@ -593,6 +791,17 @@ static Task TransferItemRendersInWpfAsync()
             window.UpdateLayout();
             window.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
             host.Theme.Apply(ThemeService.SkyTheme);
+            var guide = new BluetoothGuideWindow { Owner = window, ShowActivated = false };
+            guide.Show();
+            void ClickGuide(string name) => ((Button)guide.FindName(name)).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            ClickGuide("Next");
+            ClickGuide("Back");
+            ClickGuide("Switch");
+            Assert(((FrameworkElement)guide.FindName("Help")).Visibility == Visibility.Visible, "PAN help missing");
+            ClickGuide("Next");
+            for (var step = 0; step < 3; step++) ClickGuide("Next");
+            Assert(Equals(((Button)guide.FindName("Next")).Content, "블루투스 연결 시작"), "Wizard must reach QR step");
+            guide.Close();
             Assert(window.IsLoaded, "MainWindow did not load with a transfer item.");
             var buttons = FindVisualChildren<Button>(window).ToArray();
             Assert(buttons.Any(button => Equals(button.Content, "연결 끊기")), "Disconnect button was not rendered.");
@@ -630,15 +839,56 @@ static Task TransferItemRendersInWpfAsync()
             window.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
             texts = FindVisualChildren<TextBlock>(window).Select(item => item.Text).ToArray();
             Assert(texts.Contains("Quick · 신속 전송"), "Quick feature page was not rendered.");
-            viewModel.ShowMobileCommand.Execute(null);
+            typeof(MainViewModel).GetProperty(nameof(MainViewModel.SelectedSection))!
+                .SetValue(viewModel, "Mobile");
             window.UpdateLayout();
             window.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
             texts = FindVisualChildren<TextBlock>(window).Select(item => item.Text).ToArray();
-            Assert(texts.Contains("Mobile Touchpad") && texts.Contains("PAIRING CODE"), "Mobile Touchpad feature page was not rendered.");
+            Assert(texts.Contains("휴대폰 연결") && texts.Contains("6자리 연결 코드"), "Mobile Touchpad feature page was not rendered.");
+            var radios = FindVisualChildren<RadioButton>(window).Where(r => r.GroupName == "MobileNetwork").ToArray();
+            Assert(radios.Length == 2 && radios[0].IsChecked == true, "LAN should be selected initially");
+            Assert(radios[1].Command == viewModel.RefreshNetworkCommand, "Repeated PAN clicks must trigger a refresh");
+            radios[1].IsChecked = true;
+            window.UpdateLayout();
+            Assert(!string.IsNullOrEmpty(viewModel.QrHint), "Missing QR status");
+            Assert(viewModel.MobileAuthState == "휴대폰 미연결" && viewModel.MobileNetworkState == "모바일 서버 꺼짐", "Incorrect PAN state on idle server");
+            Assert(viewModel.PanHelpVisibility == Visibility.Visible && host.Settings.Current.PreferBluetoothPan, "PAN preference or settings shortcut missing");
+            Assert(viewModel.IsPanSelected && !viewModel.IsLanSelected, "PAN selector not bound");
+            radios[0].IsChecked = true;
+            Assert(viewModel.IsLanSelected, "LAN selector not bound");
+            ((TabControl)window.FindName("MobileTabs")).SelectedIndex = 1;
+            host.Settings.Current.ReceiveFolder = Path.Combine(Path.GetDirectoryName(testSettingsPath)!, "chat");
+            var uiChatSession = Guid.NewGuid();
+            Task.Run(async () =>
+            {
+                await host.MobileTouchpad.Chat.BeginAsync(uiChatSession, _ => Task.CompletedTask);
+                await host.MobileTouchpad.Chat.HandleAsync(JsonSerializer.SerializeToElement(new { type = "chatText", id = Guid.NewGuid(), text = "링크 검증" }), uiChatSession);
+            }).GetAwaiter().GetResult();
+            window.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle); window.UpdateLayout();
+            var chatView = (MobileChatView)((ContentControl)window.FindName("MobileChatHost")).Content;
+            var chatLinks = FindVisualChildren<TextBlock>(chatView).SelectMany(t => t.Inlines.OfType<System.Windows.Documents.Hyperlink>()).ToArray();
+            Assert(chatLinks.Length >= 1, "Completed chat must render copy/download hyperlinks.");
+            Assert(typeof(MobileChatView).GetMethod("Row", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(chatView, [chatLinks[0]]) is not null, "Hyperlink must resolve its message data context.");
+            var slimButtons = FindVisualChildren<Button>(chatView).Where(b => new[] { "붙여넣기", "파일 첨부", "전송", "초안 비우기", "다운로드 폴더 열기" }.Contains(b.Content?.ToString())).ToArray();
+            Assert(slimButtons.Length == 5 && slimButtons.All(b => b.Height <= 22 && b.FontSize <= 10), "Chat toolbar buttons must remain compact.");
+            host.MobileTouchpad.Chat.EndAsync().GetAwaiter().GetResult();
             var localMonitor = host.RemoteMouse.LocalMonitor;
             Assert(localMonitor.Monitors.Count == localMonitor.MonitorCount, "Monitor descriptors did not match the monitor count.");
             Assert(localMonitor.Monitors.All(monitor => monitor.DpiX >= 96 && monitor.DpiY >= 96), "Monitor DPI metadata was invalid.");
             host.Theme.Apply(ThemeService.CrowTheme);
+            viewModel.OpenWirelessCommand.Execute(null);
+            var wirelessWindow = application.Windows.OfType<WirelessWindow>().Single();
+            wirelessWindow.UpdateLayout();
+            wirelessWindow.WindowState = WindowState.Minimized;
+            for (var click = 0; click < 5; click++) viewModel.OpenWirelessCommand.Execute(null);
+            Assert(application.Windows.OfType<WirelessWindow>().Single() == wirelessWindow, "Repeated connection clicks must reuse one window.");
+            Assert(wirelessWindow.WindowState == WindowState.Normal, "Existing connection window must be restored.");
+            Assert(FindVisualChildren<Button>(wirelessWindow).Any(b => b.Content?.ToString() == "주소로 연결"), "Wireless connection controls were not rendered.");
+            wirelessWindow.Close();
+            viewModel.OpenWirelessCommand.Execute(null);
+            var reopened = application.Windows.OfType<WirelessWindow>().Single();
+            Assert(reopened != wirelessWindow, "Closed connection window must be recreatable.");
+            reopened.Close();
             var crowPage = (SolidColorBrush)application.Resources["PageBrush"];
             Assert(crowPage.Color == Color.FromRgb(0x05, 0x06, 0x08), "Crow black palette did not apply.");
             File.Delete(queuedFile);

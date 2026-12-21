@@ -60,7 +60,7 @@
             </Style>
             <Style TargetType="Button">
                 <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
-                <Setter Property="Foreground" Value="{DynamicResource WhiteBrush}" />
+                <Setter Property="Foreground" Value="#071725" />
                 <Setter Property="BorderThickness" Value="0" />
                 <Setter Property="Padding" Value="14,8" />
                 <Setter Property="FontWeight" Value="SemiBold" />
@@ -93,7 +93,7 @@
             </Style>
             <Style x:Key="DangerButtonStyle" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
                 <Setter Property="Background" Value="{DynamicResource DangerBrush}" />
-                <Setter Property="Foreground" Value="{DynamicResource WhiteBrush}" />
+                <Setter Property="Foreground" Value="#071725" />
             </Style>
             <Style x:Key="CancelTransferButtonStyle" TargetType="Button" BasedOn="{StaticResource DangerButtonStyle}">
                 <Setter Property="Visibility" Value="Collapsed" />
@@ -129,7 +129,7 @@
                                 </Trigger>
                                 <Trigger Property="IsSelected" Value="True">
                                     <Setter TargetName="ItemChrome" Property="Background" Value="{DynamicResource AccentDarkBrush}" />
-                                    <Setter Property="Foreground" Value="{DynamicResource WhiteBrush}" />
+                                    <Setter Property="Foreground" Value="#071725" />
                                 </Trigger>
                                 <Trigger Property="IsEnabled" Value="False">
                                     <Setter Property="Opacity" Value="0.4" />

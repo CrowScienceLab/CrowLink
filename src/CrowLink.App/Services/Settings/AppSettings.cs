@@ -5,6 +5,7 @@ public sealed class AppSettings
     public Guid DeviceId { get; set; } = Guid.NewGuid();
     public string DeviceName { get; set; } = Environment.MachineName;
     public bool UseSystemDeviceName { get; set; } = true;
+    public bool DesktopShortcutPrompted { get; set; }
     public int TcpPort { get; set; } = 45100;
     public int DiscoveryPort { get; set; } = 45101;
     public string ReceiveFolder { get; set; } = Path.Combine(
@@ -20,6 +21,8 @@ public sealed class AppSettings
     public bool AutoApproveExplorer { get; set; }
     public bool EnableQuickTransfer { get; set; }
     public bool EnableMobileTouchpad { get; set; }
+    public bool BluetoothGuideSeen { get; set; }
+    public bool PreferBluetoothPan { get; set; }
     public int MobileTouchpadPort { get; set; } = 45102;
     public double MobileSensitivity { get; set; } = 1.6;
     public double MobileScrollSpeed { get; set; } = 1.0;

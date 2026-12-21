@@ -6,9 +6,10 @@ namespace CrowLink.Services.Network;
 
 public sealed class PeerConnection : IAsyncDisposable
 {
-    private readonly TcpClient _client;
+    private readonly IDisposable _client;
+    private int _disposed;
 
-    public PeerConnection(DeviceInfo device, TcpClient client, ProtocolSerializer protocol)
+    public PeerConnection(DeviceInfo device, IDisposable client, ProtocolSerializer protocol)
     {
         Device = device;
         _client = client;
@@ -17,7 +18,7 @@ public sealed class PeerConnection : IAsyncDisposable
 
     public DeviceInfo Device { get; }
     public ProtocolSerializer Protocol { get; }
-    public bool IsConnected => _client.Connected;
+    public bool IsConnected => _disposed == 0 && (_client is not TcpClient tcp || tcp.Connected);
 
     public Task SendJsonAsync<T>(MessageType type, T payload, CancellationToken cancellationToken) =>
         Protocol.WriteJsonAsync(type, payload, cancellationToken);
@@ -27,6 +28,7 @@ public sealed class PeerConnection : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         await Protocol.DisposeAsync().ConfigureAwait(false);
         _client.Dispose();
     }

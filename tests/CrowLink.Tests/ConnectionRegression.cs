@@ -87,6 +87,7 @@ internal static class ConnectionRegression
         await second.RemoteMouse.StopAsync(timeout.Token);
         while (first.RemoteMouse.IsActive) await Task.Delay(20, timeout.Token);
         var completed = new TaskCompletionSource<TransferItem>(TaskCreationOptions.RunContinuationsAsynchronously);
+        second.Transfers.ReceiveApprovalRequested += (_, _) => Task.FromResult(true);
         second.Transfers.TransferChanged += (_, item) =>
         {
             if (item.IsIncoming && item.Status == TransferStatus.Completed) completed.TrySetResult(item);

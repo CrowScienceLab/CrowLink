@@ -10,6 +10,7 @@ using CrowLink.Services.RemoteMouse;
 using CrowLink.Services.Explorer;
 using CrowLink.Services.Mobile;
 
+
 namespace CrowLink.Services;
 
 public sealed class AppHost : IAsyncDisposable
@@ -38,6 +39,7 @@ public sealed class AppHost : IAsyncDisposable
         Explorer = explorer;
         MobileTouchpad = mobileTouchpad;
         Theme = theme;
+
     }
 
     public SettingsService Settings { get; }
@@ -51,6 +53,7 @@ public sealed class AppHost : IAsyncDisposable
     public ExplorerBridgeService Explorer { get; }
     public MobileTouchpadService MobileTouchpad { get; }
     public ThemeService Theme { get; }
+
 
     public static async Task<AppHost> CreateAsync(CancellationToken cancellationToken = default, string? settingsPath = null)
     {
@@ -73,6 +76,7 @@ public sealed class AppHost : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+
         await MobileTouchpad.DisposeAsync().ConfigureAwait(false);
         await Explorer.DisposeAsync().ConfigureAwait(false);
         await Clipboard.DisposeAsync().ConfigureAwait(false);

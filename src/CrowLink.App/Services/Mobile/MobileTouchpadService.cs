@@ -13,7 +13,7 @@ using CrowLink.Services.Settings;
 
 namespace CrowLink.Services.Mobile;
 
-public sealed class MobileTouchpadService : IAsyncDisposable
+public sealed partial class MobileTouchpadService : IAsyncDisposable
 {
     private const int MaximumHeaderBytes = 16 * 1024;
     private const int MaximumEventsPerSecond = 180;
@@ -25,10 +25,11 @@ public sealed class MobileTouchpadService : IAsyncDisposable
     private CancellationTokenSource? _serverCancellation;
     private TcpListener? _listener;
     private Task? _acceptLoop;
-    private TcpClient? _activeClient;
+    private IDisposable? _activeClient;
+    private readonly bool _loopbackOnly;
     private MobileSessionSnapshot? _session;
     private string _pairingCode = CreatePairingCode();
-    private string _status = "Mobile Touchpad가 꺼져 있습니다.";
+    private string _status = "휴대폰 연결을 시작하려면 서버를 켜세요.";
     private long _eventWindowStarted;
     private int _eventWindowCount;
     private long _lastStatisticsUpdate;
@@ -39,6 +40,7 @@ public sealed class MobileTouchpadService : IAsyncDisposable
     private bool _leftDown;
     private bool _rightDown;
     private int _failedPairingAttempts;
+    private Guid? _phoneStopRequest;
     private double _sessionSensitivity;
     private bool _sessionAcceleration;
     private string _sessionMode = "touchpad";
@@ -62,14 +64,18 @@ public sealed class MobileTouchpadService : IAsyncDisposable
         return false;
     }
 
-    public MobileTouchpadService(AppSettings settings, LogService log)
+    public MobileTouchpadService(AppSettings settings, LogService log, bool loopbackOnly = false)
     {
+        _loopbackOnly = loopbackOnly;
+        _usePan = !loopbackOnly && settings.PreferBluetoothPan;
         _settings = settings;
         _log = log;
+        Chat = new MobileChatService(settings);
         _annotation.WhiteboardChanged += enabled => _ = SendBrowserCommandAsync(new { type = "whiteboard", enabled });
     }
 
     public event Func<MobilePairingRequest, Task<bool>>? PairingRequested;
+    public MobileChatService Chat { get; }
     public event EventHandler? StateChanged;
     public event Action<MobileSharedContent>? ContentReceived;
     public event EventHandler? AutoStopped;
@@ -79,26 +85,24 @@ public sealed class MobileTouchpadService : IAsyncDisposable
     public string Status => _status;
     public string PairingCode => _pairingCode;
     public MobileSessionSnapshot? Session => _session;
-    public string LocalAddress => FindLocalAddress()?.ToString() ?? "로컬 IP를 찾지 못함";
-    public string MobileUrl => FindLocalAddress() is { } address
-        ? $"http://{address}:{_settings.MobileTouchpadPort}/mobile"
-        : $"http://<PC-IP>:{_settings.MobileTouchpadPort}/mobile";
     public string Statistics => $"{_eventsPerSecond} events/s · 평균 {_averageLatencyMs:0} ms · 누락 {_droppedEvents}";
 
     public async Task StartAsync(CancellationToken cancellationToken = default)
+    {
+        await _stopGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try { await StartCoreAsync(cancellationToken).ConfigureAwait(false); }
+        finally { _stopGate.Release(); }
+    }
+
+    private async Task StartCoreAsync(CancellationToken cancellationToken)
     {
         if (IsRunning)
         {
             return;
         }
 
-        if (_settings.MobileLocalNetworkOnly && FindLocalAddress() is null)
-        {
-            throw new InvalidOperationException("휴대폰에서 접근 가능한 사설 IPv4 네트워크를 찾지 못했습니다.");
-        }
-
         var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var listener = new TcpListener(IPAddress.Any, _settings.MobileTouchpadPort);
+        var listener = new TcpListener(_loopbackOnly ? IPAddress.Loopback : IPAddress.Any, _settings.MobileTouchpadPort);
         try
         {
             listener.Start(16);
@@ -111,6 +115,8 @@ public sealed class MobileTouchpadService : IAsyncDisposable
 
         _serverCancellation = cancellation;
         _listener = listener;
+        NetworkChange.NetworkAddressChanged += NetworkChanged;
+        RefreshAddresses();
         _eventWindowStarted = Stopwatch.GetTimestamp();
         _lastStatisticsUpdate = _eventWindowStarted;
         _sessionSensitivity = Math.Clamp(_settings.MobileSensitivity, 0.5d, 5d);
@@ -122,6 +128,13 @@ public sealed class MobileTouchpadService : IAsyncDisposable
 
     public async Task StopAsync(CancellationToken cancellationToken = default)
     {
+        await _stopGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try { await StopCoreAsync().ConfigureAwait(false); }
+        finally { _stopGate.Release(); }
+    }
+
+    private async Task StopCoreAsync()
+    {
         var listener = Interlocked.Exchange(ref _listener, null);
         var cancellation = Interlocked.Exchange(ref _serverCancellation, null);
         if (listener is null && cancellation is null)
@@ -129,9 +142,10 @@ public sealed class MobileTouchpadService : IAsyncDisposable
             return;
         }
 
+        NetworkChange.NetworkAddressChanged -= NetworkChanged;
         cancellation?.Cancel();
         listener?.Stop();
-        await DisconnectAsync("Mobile Touchpad 서버를 중지했습니다.", cancellationToken).ConfigureAwait(false);
+        await DisconnectAsync("Mobile Touchpad 서버를 중지했습니다.", CancellationToken.None).ConfigureAwait(false);
         if (_acceptLoop is { } loop)
         {
             try
@@ -162,7 +176,9 @@ public sealed class MobileTouchpadService : IAsyncDisposable
         }
 
         cancellation?.Dispose();
-        SetStatus("Mobile Touchpad가 꺼져 있습니다.");
+        var released = await ReleasePanAsync().ConfigureAwait(false);
+        if (!released) await _log.WarningAsync("PAN disconnect not confirmed").ConfigureAwait(false);
+        SetStatus(released ? "모바일 서버 꺼짐" : "서버 꺼짐 · Windows 장치에서 PAN 연결 끊기를 확인하세요.");
         await _log.InfoAsync("Mobile server stopped").ConfigureAwait(false);
     }
 
@@ -213,29 +229,37 @@ public sealed class MobileTouchpadService : IAsyncDisposable
         }
     }
 
-    private async Task HandleClientAsync(TcpClient client, CancellationToken serverCancellation)
+    private Task HandleClientAsync(TcpClient client, CancellationToken serverCancellation) =>
+        HandleStreamAsync(client.GetStream(), client, ((IPEndPoint?)client.Client.RemoteEndPoint)?.Address ?? IPAddress.None, serverCancellation);
+
+
+    private async Task HandleStreamAsync(Stream stream, TcpClient client, IPAddress remote, CancellationToken serverCancellation)
     {
         using (client)
         {
             try
             {
-                client.NoDelay = true;
-                var remote = ((IPEndPoint?)client.Client.RemoteEndPoint)?.Address ?? IPAddress.None;
                 if (_settings.MobileLocalNetworkOnly && !IsPrivateOrLocal(remote))
                 {
-                    await WriteHttpAsync(client.GetStream(), "403 Forbidden", "text/plain; charset=utf-8", "Local network only", serverCancellation)
+                    await WriteHttpAsync(stream, "403 Forbidden", "text/plain; charset=utf-8", "Local network only", serverCancellation)
                         .ConfigureAwait(false);
                     await _log.WarningAsync($"Mobile public-network request rejected: {remote}").ConfigureAwait(false);
                     return;
                 }
 
-                var stream = client.GetStream();
-                var request = await ReadHttpRequestAsync(stream, serverCancellation).ConfigureAwait(false);
+                using var handshakeTimeout = CancellationTokenSource.CreateLinkedTokenSource(serverCancellation);
+                handshakeTimeout.CancelAfter(TimeSpan.FromSeconds(15));
+                var request = await ReadHttpRequestAsync(stream, handshakeTimeout.Token).ConfigureAwait(false);
                 if (request is null)
                 {
                     return;
                 }
 
+                if (client.Client.LocalEndPoint is not IPEndPoint endpoint || !AcceptsAddress(endpoint.Address))
+                {
+                    await WriteHttpAsync(stream, "403 Forbidden", "text/plain; charset=utf-8", "Select the matching network in CrowLink Mobile.", serverCancellation);
+                    return;
+                }
                 if (request.Path.Equals("/mobile", StringComparison.OrdinalIgnoreCase) || request.Path == "/")
                 {
                     await WriteHttpAsync(stream, "200 OK", "text/html; charset=utf-8", MobileWebAssets.Html(_settings.DeviceName), serverCancellation)
@@ -259,14 +283,25 @@ public sealed class MobileTouchpadService : IAsyncDisposable
                     return;
                 }
 
-                await using var socket = await MobileWebSocket.AcceptAsync(stream, request.Headers, serverCancellation)
+                if (request.Headers.TryGetValue("Origin", out var origin) &&
+                    (!request.Headers.TryGetValue("Host", out var host) ||
+                     !Uri.TryCreate(origin, UriKind.Absolute, out var originUri) ||
+                     originUri.Scheme != Uri.UriSchemeHttp ||
+                     !originUri.Authority.Equals(host, StringComparison.OrdinalIgnoreCase)))
+                {
+                    await WriteHttpAsync(stream, "403 Forbidden", "text/plain; charset=utf-8",
+                        "Cross-origin mobile connections are not allowed", serverCancellation).ConfigureAwait(false);
+                    return;
+                }
+
+                await using var socket = await MobileWebSocket.AcceptAsync(stream, request.Headers, handshakeTimeout.Token)
                     .ConfigureAwait(false);
                 if (socket is null)
                 {
                     return;
                 }
 
-                await HandleWebSocketAsync(client, socket, remote, serverCancellation).ConfigureAwait(false);
+                await HandleWebSocketAsync(client, socket, remote, endpoint.Address, serverCancellation).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -283,14 +318,18 @@ public sealed class MobileTouchpadService : IAsyncDisposable
     }
 
     private async Task HandleWebSocketAsync(
-        TcpClient client,
+        IDisposable client,
         MobileWebSocket socket,
-        IPAddress remote,
+        IPAddress remote, IPAddress local,
         CancellationToken cancellationToken)
     {
         SetStatus($"휴대폰 감지 · {remote}");
         await _log.InfoAsync($"Mobile client detected: {remote}").ConfigureAwait(false);
-        var firstMessage = await socket.ReceiveTextAsync(cancellationToken).ConfigureAwait(false);
+        using var helloTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        helloTimeout.CancelAfter(TimeSpan.FromSeconds(15));
+        var firstMessage = await socket.ReceiveTextAsync(helloTimeout.Token).ConfigureAwait(false);
+        if (!AcceptsAddress(local)) return;
+        if (IsResumeRequest(firstMessage)) { await HandleResumeAsync(client, socket, firstMessage!, cancellationToken); return; }
         if (!TryReadHello(firstMessage, out var suppliedCode, out var deviceName) || !MatchesPairingCode(suppliedCode))
         {
             if (Interlocked.Increment(ref _failedPairingAttempts) >= 5)
@@ -328,13 +367,15 @@ public sealed class MobileTouchpadService : IAsyncDisposable
         Interlocked.Exchange(ref _failedPairingAttempts, 0);
         lock (_stateGate)
         {
-            if (_session is not null)
+            if (_session is not null || !AcceptsAddress(local) || !MatchesPairingCode(suppliedCode))
             {
                 approved = false;
             }
             else
             {
                 _session = session;
+                if (UsePan) _managedPan = local;
+                _resumeToken = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
                 _activeClient = client;
                 _pairingCode = CreatePairingCode();
                 _sessionSensitivity = Math.Clamp(_settings.MobileSensitivity, 0.5d, 5d);
@@ -346,72 +387,47 @@ public sealed class MobileTouchpadService : IAsyncDisposable
 
         if (!approved)
         {
-            await SendAsync(socket, new { type = "error", message = "다른 휴대폰이 먼저 연결되었습니다." }, cancellationToken)
+            await SendAsync(socket, new { type = "error", message = "연결 상태 또는 코드가 바뀌었습니다. 새 QR과 코드를 확인하세요." }, cancellationToken)
                 .ConfigureAwait(false);
             return;
         }
 
-        var monitorInfo = MouseInputInjector.GetMonitorInfo();
-        var monitors = monitorInfo.Monitors.Select((monitor, index) => new
-        {
-            index,
-            name = monitor.IsPrimary ? $"주 화면 · {monitor.Width}×{monitor.Height}" : $"화면 {index + 1} · {monitor.Width}×{monitor.Height}",
-            width = monitor.Width,
-            height = monitor.Height,
-            primary = monitor.IsPrimary,
-        }).ToArray();
-        _sessionMonitorIndex = Array.FindIndex(monitors, monitor => monitor.primary);
-        if (_sessionMonitorIndex < 0)
-        {
-            _sessionMonitorIndex = 0;
-        }
-
-        await SendAsync(socket, new
-        {
-            type = "paired",
-            session = session.SessionId,
-            sensitivity = _sessionSensitivity,
-            acceleration = _sessionAcceleration,
-            monitorIndex = _sessionMonitorIndex,
-            monitors,
-        }, cancellationToken).ConfigureAwait(false);
-        _activeSocket = socket;
-        SetStatus($"{deviceName} 연결됨 · Ctrl+Alt+Esc 또는 연결 종료로 해제");
-        await _log.InfoAsync($"Mobile connected: {deviceName} ({remote})").ConfigureAwait(false);
-
         try
         {
-            while (!cancellationToken.IsCancellationRequested)
+            var monitorInfo = MouseInputInjector.GetMonitorInfo();
+            var monitors = monitorInfo.Monitors.Select((monitor, index) => new
             {
-                var text = await socket.ReceiveTextAsync(cancellationToken, MobileContentLimits.MessageBytes).ConfigureAwait(false);
-                if (text is null || !await ProcessInputAsync(text, session, socket, cancellationToken).ConfigureAwait(false))
-                {
-                    break;
-                }
-            }
-        }
-        finally
-        {
-            var ownsSession = false;
-            lock (_stateGate)
+                index,
+                name = monitor.IsPrimary ? $"주 화면 · {monitor.Width}×{monitor.Height}" : $"화면 {index + 1} · {monitor.Width}×{monitor.Height}",
+                width = monitor.Width,
+                height = monitor.Height,
+                primary = monitor.IsPrimary,
+            }).ToArray();
+            _sessionMonitorIndex = Array.FindIndex(monitors, monitor => monitor.primary);
+            if (_sessionMonitorIndex < 0)
             {
-                if (_session?.SessionId == session.SessionId)
-                {
-                    _session = null;
-                    _activeClient = null;
-                    ownsSession = true;
-                }
+                _sessionMonitorIndex = 0;
             }
 
-            if (ownsSession)
+            await SendAsync(socket, new
             {
-                _activeSocket = null;
-                ReleaseButtons();
-                SetStatus("휴대폰 연결 종료 · 서버를 자동으로 중지합니다.");
-                await _log.InfoAsync($"Mobile disconnected: {deviceName}").ConfigureAwait(false);
-                QueueAutoStop();
-            }
+                type = "paired",
+                session = session.SessionId,
+                resumeToken = _resumeToken,
+                sensitivity = _sessionSensitivity,
+                acceleration = _sessionAcceleration,
+                monitorIndex = _sessionMonitorIndex,
+                monitors,
+            }, cancellationToken).ConfigureAwait(false);
+            _activeSocket = socket;
+            if (!await Chat.BeginAsync(session.SessionId, payload => SendAsync(socket, payload, cancellationToken),
+                () => Session?.SessionId == session.SessionId)) return;
+            SetStatus($"{deviceName} 연결됨 · Ctrl+Alt+Esc 또는 연결 종료로 해제");
+            await _log.InfoAsync($"Mobile connected: {deviceName} ({remote})").ConfigureAwait(false);
+
+            await ReceiveMobileLoopAsync(socket, session, cancellationToken);
         }
+        finally { await CompleteMobileSocketAsync(client, session, cancellationToken); }
     }
 
     private async Task<bool> ProcessInputAsync(
@@ -424,14 +440,22 @@ public sealed class MobileTouchpadService : IAsyncDisposable
         var root = document.RootElement;
         if (!TryGetString(root, "type", out var type) ||
             !TryGetGuid(root, "session", out var sessionId) ||
-            sessionId != session.SessionId)
+            sessionId != session.SessionId || Session?.SessionId != sessionId || !ReferenceEquals(_activeSocket, socket))
         {
             return true;
         }
 
         if (type == "disconnect")
         {
+            lock (_stateGate) _phoneStopRequest = session.SessionId;
             return false;
+        }
+
+        if (type is "pickerBegin" or "pickerEnd" or "visibility") { await HandleLifecycleAsync(type, root, session, socket, cancellationToken); return true; }
+        if (type.StartsWith("chat", StringComparison.Ordinal))
+        {
+            await Chat.HandleAsync(root, session.SessionId);
+            return true;
         }
 
         if (type == "settings")
@@ -448,13 +472,13 @@ public sealed class MobileTouchpadService : IAsyncDisposable
             _lastCaptureTick = Environment.TickCount64;
             try
             {
-            var displays = MouseInputInjector.GetMonitorInfo().Monitors;
-            var jpeg = DesktopScreenCapture.Capture(displays[Math.Clamp(_sessionMonitorIndex, 0, displays.Count - 1)]);
-            var folder = Path.Combine(_settings.ReceiveFolder, "Captures");
-            Directory.CreateDirectory(folder);
-            var filename = $"CrowLink-{DateTime.Now:yyyyMMdd-HHmmss-fff}.jpg";
-            await File.WriteAllBytesAsync(Path.Combine(folder, filename), Convert.FromBase64String(jpeg), cancellationToken);
-            await SendAsync(socket, new { type = "captured", filename }, cancellationToken);
+                var displays = MouseInputInjector.GetMonitorInfo().Monitors;
+                var jpeg = DesktopScreenCapture.Capture(displays[Math.Clamp(_sessionMonitorIndex, 0, displays.Count - 1)]);
+                var folder = Path.Combine(_settings.ReceiveFolder, "Captures");
+                Directory.CreateDirectory(folder);
+                var filename = $"CrowLink-{DateTime.Now:yyyyMMdd-HHmmss-fff}.jpg";
+                await File.WriteAllBytesAsync(Path.Combine(folder, filename), Convert.FromBase64String(jpeg), cancellationToken);
+                await SendAsync(socket, new { type = "captured", filename }, cancellationToken);
             }
             catch (Exception exception)
             {
@@ -492,6 +516,7 @@ public sealed class MobileTouchpadService : IAsyncDisposable
             return true;
         }
 
+        if (_pickerUntil > DateTimeOffset.UtcNow) return true;
         if (!AllowInputEvent())
         {
             Interlocked.Increment(ref _droppedEvents);
@@ -628,9 +653,10 @@ public sealed class MobileTouchpadService : IAsyncDisposable
             {
                 // Let the current WebSocket task unwind before StopAsync waits for clients.
                 await Task.Delay(150).ConfigureAwait(false);
+                if (HasActiveSession || !IsRunning) return;
                 _settings.EnableMobileTouchpad = false;
                 await StopAsync().ConfigureAwait(false);
-                SetStatus("휴대폰 연결 종료 · 서버 자동 중지");
+                if (!UsePan) SetStatus("휴대폰 연결 종료 · 서버 자동 중지");
                 AutoStopped?.Invoke(this, EventArgs.Empty);
             }
             catch (Exception exception)
@@ -704,13 +730,18 @@ public sealed class MobileTouchpadService : IAsyncDisposable
         }
     }
 
-    private async Task DisconnectAsync(string status, CancellationToken cancellationToken)
+    private async Task DisconnectAsync(string status, CancellationToken cancellationToken, Guid? expectedSession = null, CancellationToken lifecycleToken = default)
     {
-        TcpClient? client;
+        IDisposable? client;
+        Guid? disconnectedSession;
         lock (_stateGate)
         {
+            if (lifecycleToken.IsCancellationRequested || (expectedSession is { } expected && _session?.SessionId != expected)) return;
+            CancelLifecycleTimers(); _resumeToken = ""; _pickerUntil = DateTimeOffset.MinValue;
+            disconnectedSession = _session?.SessionId;
             client = _activeClient;
             _activeClient = null;
+            _activeSocket = null;
             _session = null;
         }
 
@@ -719,17 +750,20 @@ public sealed class MobileTouchpadService : IAsyncDisposable
         {
             try
             {
-                client.Client.Shutdown(SocketShutdown.Both);
+                if (client is TcpClient tcp) tcp.Client.Shutdown(SocketShutdown.Both);
             }
             catch (SocketException)
             {
             }
 
-            client.Close();
+            client.Dispose();
         }
+
+        if (disconnectedSession is { } sessionId) await Chat.EndAsync(sessionId).ConfigureAwait(false);
 
         cancellationToken.ThrowIfCancellationRequested();
         SetStatus(status);
+        if (UsePan && lifecycleToken.CanBeCanceled && disconnectedSession != null) QueueAutoStop();
         if (client is not null)
         {
             await _log.InfoAsync("Mobile input session stopped").ConfigureAwait(false);
@@ -879,7 +913,7 @@ public sealed class MobileTouchpadService : IAsyncDisposable
         var header = Encoding.ASCII.GetBytes(
             $"HTTP/1.1 {status}\r\nContent-Type: {contentType}\r\nContent-Length: {payload.Length}\r\n" +
             "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n" +
-            "Content-Security-Policy: default-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:\r\nConnection: close\r\n\r\n");
+            "Content-Security-Policy: default-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; connect-src 'self' ws: wss:\r\nConnection: close\r\n\r\n");
         await stream.WriteAsync(header, cancellationToken).ConfigureAwait(false);
         await stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
     }
@@ -965,38 +999,6 @@ public sealed class MobileTouchpadService : IAsyncDisposable
     }
 
     private static string CreatePairingCode() => RandomNumberGenerator.GetInt32(0, 1_000_000).ToString("D6");
-
-    private static IPAddress? FindLocalAddress()
-    {
-        return NetworkInterface.GetAllNetworkInterfaces()
-            .Where(network => network.OperationalStatus == OperationalStatus.Up &&
-                              network.NetworkInterfaceType is not NetworkInterfaceType.Loopback and not NetworkInterfaceType.Tunnel)
-            .SelectMany(network =>
-            {
-                var properties = network.GetIPProperties();
-                var hasGateway = properties.GatewayAddresses.Any(gateway =>
-                    !gateway.Address.Equals(IPAddress.Any) && !gateway.Address.Equals(IPAddress.IPv6Any));
-                var isPhysical = !network.Description.Contains("virtual", StringComparison.OrdinalIgnoreCase) &&
-                                 !network.Description.Contains("hyper-v", StringComparison.OrdinalIgnoreCase) &&
-                                 !network.Description.Contains("wsl", StringComparison.OrdinalIgnoreCase);
-                return properties.UnicastAddresses
-                    .Select(address => new
-                    {
-                        address.Address,
-                        HasGateway = hasGateway,
-                        IsPhysical = isPhysical,
-                        PreferredType = network.NetworkInterfaceType is NetworkInterfaceType.Wireless80211 or NetworkInterfaceType.Ethernet,
-                        network.Speed,
-                    });
-            })
-            .Where(candidate => candidate.Address.AddressFamily == AddressFamily.InterNetwork && IsPrivateOrLocal(candidate.Address))
-            .OrderByDescending(candidate => candidate.HasGateway)
-            .ThenByDescending(candidate => candidate.IsPhysical)
-            .ThenByDescending(candidate => candidate.PreferredType)
-            .ThenByDescending(candidate => candidate.Speed)
-            .Select(candidate => candidate.Address)
-            .FirstOrDefault();
-    }
 
     public static bool IsPrivateOrLocal(IPAddress address)
     {

@@ -33,6 +33,7 @@ public sealed class FileTransferService : IAsyncDisposable
     public event EventHandler<TransferItem>? TransferChanged;
     public event EventHandler<IncomingRootCompletedEventArgs>? IncomingRootCompleted;
     public Func<Guid, FileMetadataMessage, bool>? AcceptExplorerMetadata { get; set; }
+    public event Func<Guid, FileMetadataMessage, Task<bool>>? ReceiveApprovalRequested;
 
     public async Task<bool> CancelTransferAsync(Guid batchId)
     {
@@ -51,6 +52,8 @@ public sealed class FileTransferService : IAsyncDisposable
         Guid explorerPackageId = default,
         CancellationToken cancellationToken = default)
     {
+        if (connection.Device.LinkName.StartsWith("Bluetooth", StringComparison.Ordinal))
+            throw new InvalidOperationException("파일은 LAN 또는 Wi-Fi Direct로 전송하세요. Bluetooth는 입력·클립보드용입니다.");
         var sentAny = false;
         var allSucceeded = true;
         foreach (var sourcePath in paths.Distinct(StringComparer.OrdinalIgnoreCase))
@@ -206,6 +209,9 @@ public sealed class FileTransferService : IAsyncDisposable
 
     private async Task OnMessageReceivedAsync(PeerMessageEventArgs args)
     {
+        if (args.Connection.Device.LinkName.StartsWith("Bluetooth", StringComparison.Ordinal) &&
+            args.Message.Type is MessageType.FileMetadata or MessageType.FileChunk or MessageType.FileComplete)
+            throw new InvalidDataException("Bluetooth file transfer is not supported in 2.0.");
         switch (args.Message.Type)
         {
             case MessageType.FileMetadata:
@@ -215,13 +221,13 @@ public sealed class FileTransferService : IAsyncDisposable
                     _lifetimeCts.Token).ConfigureAwait(false);
                 break;
             case MessageType.FileChunk:
-                await HandleChunkAsync(args.Message.Payload, _lifetimeCts.Token).ConfigureAwait(false);
+                await HandleChunkAsync(args.Connection.Device.Id, args.Message.Payload, _lifetimeCts.Token).ConfigureAwait(false);
                 break;
             case MessageType.FileComplete:
-                await HandleCompleteAsync(ProtocolSerializer.Deserialize<FileCompleteMessage>(args.Message), _lifetimeCts.Token).ConfigureAwait(false);
+                await HandleCompleteAsync(args.Connection.Device.Id, ProtocolSerializer.Deserialize<FileCompleteMessage>(args.Message), _lifetimeCts.Token).ConfigureAwait(false);
                 break;
             case MessageType.TransferCancel:
-                await HandleCancelAsync(ProtocolSerializer.Deserialize<TransferCancelMessage>(args.Message)).ConfigureAwait(false);
+                await HandleCancelAsync(args.Connection.Device.Id, ProtocolSerializer.Deserialize<TransferCancelMessage>(args.Message)).ConfigureAwait(false);
                 break;
         }
     }
@@ -233,6 +239,17 @@ public sealed class FileTransferService : IAsyncDisposable
         if (metadata.BatchId == Guid.Empty || metadata.TransferId == Guid.Empty || metadata.Size < 0)
         {
             throw new InvalidDataException("Invalid file metadata.");
+        }
+
+        if (metadata.IsRoot && metadata.ExplorerPackageId == Guid.Empty && !_settings.AutoApproveShare)
+        {
+            var handlers = ReceiveApprovalRequested?.GetInvocationList()
+                .Cast<Func<Guid, FileMetadataMessage, Task<bool>>>().ToArray();
+            if (handlers is null || handlers.Length == 0)
+                throw new InvalidDataException("File receipt requires user approval.");
+            foreach (var handler in handlers)
+                if (!await handler(deviceId, metadata).ConfigureAwait(false))
+                    throw new InvalidDataException("The user declined the incoming file transfer.");
         }
 
         var receiveRoot = Path.GetFullPath(_settings.ReceiveFolder);
@@ -274,6 +291,10 @@ public sealed class FileTransferService : IAsyncDisposable
             throw new InvalidDataException("Metadata was received before the batch root.");
         }
 
+        if (batch.DeviceId != deviceId || batch.ExplorerPackageId != metadata.ExplorerPackageId ||
+            (!metadata.IsRoot && !batch.IsDirectory))
+            throw new InvalidDataException("File metadata does not belong to this peer or transfer root.");
+
         batch.Item.TotalBytes += metadata.IsDirectory ? 0 : metadata.Size;
         var destinationPath = ResolveEntryPath(receiveRoot, batch, metadata);
         if (metadata.IsDirectory)
@@ -304,13 +325,16 @@ public sealed class FileTransferService : IAsyncDisposable
         cancellationToken.ThrowIfCancellationRequested();
     }
 
-    private async Task HandleChunkAsync(byte[] payload, CancellationToken cancellationToken)
+    private async Task HandleChunkAsync(Guid deviceId, byte[] payload, CancellationToken cancellationToken)
     {
         var (transferId, data) = FileChunkMessage.Parse(payload);
         if (!_incomingFiles.TryGetValue(transferId, out var file))
         {
             throw new InvalidDataException("A file chunk arrived without metadata.");
         }
+
+        if (file.Batch.DeviceId != deviceId)
+            throw new InvalidDataException("A peer cannot write to another peer's transfer.");
 
         if (file.BytesWritten + data.Length > file.Metadata.Size)
         {
@@ -323,10 +347,17 @@ public sealed class FileTransferService : IAsyncDisposable
         TransferChanged?.Invoke(this, file.Batch.Item);
     }
 
-    private async Task HandleCompleteAsync(FileCompleteMessage message, CancellationToken cancellationToken)
+    private async Task HandleCompleteAsync(Guid deviceId, FileCompleteMessage message, CancellationToken cancellationToken)
     {
         if (message.IsBatchComplete)
         {
+            if (_incomingBatches.TryGetValue(message.BatchId, out var pending))
+            {
+                if (pending.DeviceId != deviceId)
+                    throw new InvalidDataException("A peer cannot complete another peer's transfer.");
+                if (_incomingFiles.Values.Any(file => file.Metadata.BatchId == message.BatchId))
+                    throw new InvalidDataException("A batch cannot complete while files are unfinished.");
+            }
             if (_incomingBatches.TryRemove(message.BatchId, out var batch))
             {
                 batch.Item.ReceivedPath = batch.RootDestination;
@@ -344,11 +375,15 @@ public sealed class FileTransferService : IAsyncDisposable
             return;
         }
 
-        if (!_incomingFiles.TryRemove(message.TransferId, out var file))
+        if (!_incomingFiles.TryGetValue(message.TransferId, out var file))
         {
             // Directory entries do not own a stream and require no finalization.
             return;
         }
+
+        if (file.Batch.DeviceId != deviceId || file.Metadata.BatchId != message.BatchId)
+            throw new InvalidDataException("File completion does not belong to this peer or batch.");
+        if (!_incomingFiles.TryRemove(message.TransferId, out file)) return;
 
         try
         {
@@ -370,8 +405,10 @@ public sealed class FileTransferService : IAsyncDisposable
         }
     }
 
-    private async Task HandleCancelAsync(TransferCancelMessage message)
+    private async Task HandleCancelAsync(Guid deviceId, TransferCancelMessage message)
     {
+        if (_incomingBatches.TryGetValue(message.BatchId, out var pending) && pending.DeviceId != deviceId)
+            throw new InvalidDataException("A peer cannot cancel another peer's transfer.");
         if (_incomingBatches.TryRemove(message.BatchId, out var batch))
         {
             batch.Item.Status = TransferStatus.Cancelled;
@@ -379,7 +416,7 @@ public sealed class FileTransferService : IAsyncDisposable
             TransferChanged?.Invoke(this, batch.Item);
         }
 
-        foreach (var entry in _incomingFiles.Where(entry => entry.Value.Metadata.BatchId == message.BatchId).ToArray())
+        foreach (var entry in _incomingFiles.Where(entry => entry.Value.Metadata.BatchId == message.BatchId && entry.Value.Batch.DeviceId == deviceId).ToArray())
         {
             if (_incomingFiles.TryRemove(entry.Key, out var file))
             {

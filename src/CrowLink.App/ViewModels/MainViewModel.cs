@@ -19,9 +19,10 @@ using CrowLink.Views;
 
 namespace CrowLink.ViewModels;
 
-public sealed class MainViewModel : ObservableObject
+public sealed partial class MainViewModel : ObservableObject
 {
     private readonly AppHost _host;
+    private WirelessWindow? _wirelessWindow;
     private DeviceInfo? _selectedDevice;
     private bool _isDragOver;
     private string _serviceStatus = "시작 중…";
@@ -40,6 +41,7 @@ public sealed class MainViewModel : ObservableObject
     public MainViewModel(AppHost host)
     {
         _host = host;
+        _panWatch.Tick += (_, _) => PollPan();
         _mobileTextTimer.Tick += async (_, _) => { _mobileTextTimer.Stop(); await SendMobileTextAsync(); };
         Devices = [];
         Transfers = [];
@@ -57,15 +59,31 @@ public sealed class MainViewModel : ObservableObject
         SendImageClipboardCommand = new AsyncRelayCommand(SendImageClipboardAsync, () => HasSelectedConnection);
         ToggleRemoteMouseCommand = new AsyncRelayCommand(ToggleRemoteMouseAsync, () => HasSelectedConnection || _host.RemoteMouse.IsActive);
         OpenSettingsCommand = new AsyncRelayCommand(OpenSettingsAsync);
+        OpenWirelessCommand = new RelayCommand(OpenWireless);
         ShowConnectCommand = new RelayCommand(() => SelectedSection = "Connect");
         ShowShareCommand = new RelayCommand(() => SelectedSection = "Share");
         ShowControlCommand = new RelayCommand(() => SelectedSection = "Control");
         ShowExplorerCommand = new RelayCommand(() => SelectedSection = "Explorer");
-        ShowMobileCommand = new RelayCommand(() => SelectedSection = "Mobile");
+        ShowMobileCommand = new AsyncRelayCommand(ShowMobileAsync);
+        DisconnectPanCommand = new AsyncRelayCommand(async () =>
+        {
+            if (!IsPanSelected || _qrUrl == null) return;
+            try
+            {
+                ResetPanAttempt();
+                await _host.MobileTouchpad.DisconnectPanAsync();
+                _host.Settings.Current.EnableMobileTouchpad = false;
+                await _host.Settings.SaveAsync();
+                RefreshMobileQr();
+            }
+            catch (Exception ex) { await _host.Log.ErrorAsync("PAN disconnect failed", ex); }
+        });
         ToggleMobileServerCommand = new AsyncRelayCommand(ToggleMobileServerAsync);
         DisconnectMobileCommand = new AsyncRelayCommand(DisconnectMobileAsync, () => _host.MobileTouchpad.HasActiveSession);
         RefreshMobileCodeCommand = new RelayCommand(RefreshMobileCode, () => !_host.MobileTouchpad.HasActiveSession);
-        CopyMobileUrlCommand = new RelayCommand(CopyMobileUrl, () => _host.MobileTouchpad.IsRunning);
+        CopyMobileUrlCommand = new RelayCommand(CopyMobileUrl, () => _qrUrl is not null);
+        RefreshNetworkCommand = new RelayCommand(RefreshNetwork);
+        OpenBluetoothCommand = new RelayCommand(OpenBluetoothSettings);
         SendMobileTextCommand = new AsyncRelayCommand(SendMobileTextAsync, () => IsMobileSessionActive);
         SendMobileClipboardCommand = new AsyncRelayCommand(SendMobileClipboardAsync, () => IsMobileSessionActive);
         CopyMobileReceivedCommand = new RelayCommand(CopyMobileReceived);
@@ -82,6 +100,7 @@ public sealed class MainViewModel : ObservableObject
         _host.Connections.DeviceDisconnected += OnDeviceDisconnected;
         _host.Transfers.TransferAdded += OnTransferAdded;
         _host.Transfers.TransferChanged += OnTransferChanged;
+        _host.Transfers.ReceiveApprovalRequested += RequestFileReceiveApprovalAsync;
         _host.Pairing.ApprovalRequested += RequestPairApprovalAsync;
         _host.Clipboard.ContentReceived += OnClipboardContentReceivedAsync;
         _host.Clipboard.ResultReceived += (_, result) => Dispatch(() =>
@@ -110,6 +129,22 @@ public sealed class MainViewModel : ObservableObject
     }
 
     public string DeviceName => _host.Settings.Current.DeviceName;
+    private void OpenWireless()
+    {
+        if (_wirelessWindow is { } existing)
+        {
+            if (existing.WindowState == WindowState.Minimized) existing.WindowState = WindowState.Normal;
+            existing.Activate();
+            return;
+        }
+        var window = new WirelessWindow(_host) { Owner = Application.Current?.MainWindow };
+        _wirelessWindow = window;
+        window.Closed += (_, _) => _wirelessWindow = null;
+        window.Show();
+    }
+
+    public RelayCommand OpenWirelessCommand { get; }
+    public MobileChatService MobileChat => _host.MobileTouchpad.Chat;
     private string _mobileBrowserText = string.Empty;
     private string _mobileExchangeStatus = "연결 후 텍스트와 이미지를 교환할 수 있습니다.";
     private string _mobileReceivedText = string.Empty;
@@ -256,7 +291,9 @@ public sealed class MainViewModel : ObservableObject
     public RelayCommand ShowShareCommand { get; }
     public RelayCommand ShowControlCommand { get; }
     public RelayCommand ShowExplorerCommand { get; }
-    public RelayCommand ShowMobileCommand { get; }
+    public AsyncRelayCommand ShowMobileCommand { get; }
+    public AsyncRelayCommand DisconnectPanCommand { get; }
+    public Visibility DisconnectPanVisibility => IsPanSelected && _qrUrl != null ? Visibility.Visible : Visibility.Collapsed;
     public AsyncRelayCommand ToggleMobileServerCommand { get; }
     public AsyncRelayCommand DisconnectMobileCommand { get; }
     public RelayCommand RefreshMobileCodeCommand { get; }
@@ -297,6 +334,7 @@ public sealed class MainViewModel : ObservableObject
                 OnPropertyChanged(nameof(IsControlSelected));
                 OnPropertyChanged(nameof(IsExplorerSelected));
                 OnPropertyChanged(nameof(IsMobileSelected));
+                UpdatePanConnection();
             }
         }
     }
@@ -313,11 +351,32 @@ public sealed class MainViewModel : ObservableObject
     public bool IsMobileSelected => SelectedSection == "Mobile";
 
     public string MobileStatus => _host.MobileTouchpad.Status;
-    public string MobileUrl => _host.MobileTouchpad.MobileUrl;
+    private string? _qrUrl;
+    public RelayCommand RefreshNetworkCommand { get; }
+    public bool CanSelectNetwork => !IsMobileSessionActive;
+    public bool IsPanSelected
+    {
+        get => _host.MobileTouchpad.UsePan;
+        set { if (value) ChooseNetwork(true); }
+    }
+    public bool IsLanSelected
+    {
+        get => !IsPanSelected;
+        set { if (value) ChooseNetwork(false); }
+    }
+    public string NetworkLabel => _host.MobileTouchpad.NetworkLabel;
+    public string NetworkGuide => IsMobileSessionActive ? "PC 승인 완료 · 연결 방식을 바꾸려면 휴대폰 연결을 중지하세요."
+        : IsPanSelected ? PanGuide
+        : "휴대폰을 PC와 같은 공유기의 Wi-Fi에 연결하고 QR을 스캔하세요. PC는 유선 LAN도 가능합니다.";
+    public string QrHint => !_host.MobileTouchpad.IsRunning ? "모바일 서버 꺼짐"
+        : _qrUrl is null ? IsPanSelected ? "블루투스 PAN 연결 대기" : "로컬 네트워크 연결 대기"
+        : "QR을 스캔하거나 아래 주소를 여세요.";
+    public string MobileUrl => _qrUrl ?? "";
     public string MobilePairingCode
     {
         get
         {
+            if (_qrUrl is null || IsMobileSessionActive) return "––– –––";
             var code = _host.MobileTouchpad.PairingCode;
             return code.Length == 6 ? $"{code[..3]} {code[3..]}" : code;
         }
@@ -326,12 +385,12 @@ public sealed class MainViewModel : ObservableObject
         ? $"{session.DeviceName} · {session.Address}"
         : "연결된 휴대폰 없음";
     public string MobileStatistics => _host.MobileTouchpad.Statistics;
-    public string MobileServerButtonText => _host.MobileTouchpad.IsRunning ? "서버 중지" : "서버 시작";
-    public string MobileStopButtonText => _host.MobileTouchpad.HasActiveSession ? "중지" : "중지 대기";
+    public string MobileServerButtonText => _host.MobileTouchpad.IsRunning ? "서버 중지" : "서버 다시 시작";
+    public string MobileStopButtonText => _host.MobileTouchpad.HasActiveSession ? "연결 중지" : "연결 대기 중";
     public bool IsMobileSessionActive => _host.MobileTouchpad.HasActiveSession;
     public string MobileHeaderText => _host.MobileTouchpad.HasActiveSession
-        ? "MOBILE ON"
-        : _host.MobileTouchpad.IsRunning ? "MOBILE WAIT" : "MOBILE OFF";
+        ? "휴대폰 연결됨"
+        : _host.MobileTouchpad.IsRunning ? "휴대폰 대기" : "모바일 꺼짐";
     public Brush MobileStateBrush => new SolidColorBrush(_host.MobileTouchpad.HasActiveSession
         ? Color.FromRgb(0x63, 0xED, 0xB0)
         : _host.MobileTouchpad.IsRunning
@@ -538,6 +597,7 @@ public sealed class MainViewModel : ObservableObject
                 try
                 {
                     await _host.MobileTouchpad.StartAsync().ConfigureAwait(true);
+                    if (IsPanSelected) SelectedSection = "Mobile";
                     RefreshMobileQr();
                 }
                 catch (Exception mobileException)
@@ -917,6 +977,46 @@ public sealed class MainViewModel : ObservableObject
             return result == MessageBoxResult.Yes;
         }).Task;
 
+    private Task<bool> RequestFileReceiveApprovalAsync(Guid deviceId, FileMetadataMessage metadata) =>
+        Application.Current.Dispatcher.InvokeAsync(() =>
+        {
+            var sender = _host.Connections.TryGetConnection(deviceId, out var connection)
+                ? connection!.Device.Name : "상대 PC";
+            return MessageBox.Show(Application.Current.MainWindow,
+                $"{sender}에서 {metadata.RelativePath} 수신을 요청했습니다.\n\n이 PC의 수신 폴더에 저장하시겠습니까?",
+                "CrowLink 파일 수신", MessageBoxButton.YesNo, MessageBoxImage.Question,
+                MessageBoxResult.No) == MessageBoxResult.Yes;
+        }).Task;
+
+    private async Task ShowMobileAsync()
+    {
+        SelectedSection = "Mobile";
+        _host.MobileTouchpad.RefreshAddresses();
+        if (_host.MobileTouchpad.IsRunning)
+        {
+            RefreshMobileQr();
+            return;
+        }
+
+        try
+        {
+            await _host.MobileTouchpad.StartAsync().ConfigureAwait(true);
+            _host.Settings.Current.EnableMobileTouchpad = true;
+            await _host.Settings.SaveAsync().ConfigureAwait(true);
+            RefreshMobileQr();
+        }
+        catch (Exception exception)
+        {
+            await _host.Log.ErrorAsync("Mobile Touchpad auto-start failed", exception).ConfigureAwait(true);
+            RefreshMobileQr();
+            MessageBox.Show(
+                $"모바일 서버를 자동으로 시작하지 못했습니다. 네트워크 또는 방화벽 설정을 확인하세요.\n\n{exception.Message}",
+                "CrowLink Mobile Touchpad",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
+    }
+
     private async Task ToggleMobileServerAsync()
     {
         try
@@ -946,9 +1046,13 @@ public sealed class MainViewModel : ObservableObject
     {
         try
         {
-            await _host.MobileTouchpad.StopAsync().ConfigureAwait(true);
-            _host.Settings.Current.EnableMobileTouchpad = false;
-            await _host.Settings.SaveAsync().ConfigureAwait(true);
+            if (IsPanSelected)
+            {
+                await _host.MobileTouchpad.StopAsync().ConfigureAwait(true);
+                _host.Settings.Current.EnableMobileTouchpad = false;
+                await _host.Settings.SaveAsync();
+            }
+            else await _host.MobileTouchpad.DisconnectAsync().ConfigureAwait(true);
             RefreshMobileQr();
         }
         catch (Exception exception)
@@ -967,7 +1071,7 @@ public sealed class MainViewModel : ObservableObject
     {
         try
         {
-            System.Windows.Clipboard.SetText(MobileUrl);
+            if (_qrUrl is not null) System.Windows.Clipboard.SetText(_qrUrl);
         }
         catch (Exception exception)
         {
@@ -979,9 +1083,12 @@ public sealed class MainViewModel : ObservableObject
     {
         try
         {
-            _mobileQrImage = _host.MobileTouchpad.IsRunning
-                ? MobileQrCode.CreateBitmap(_host.MobileTouchpad.MobileUrl, 4)
-                : null;
+            var url = _host.MobileTouchpad.IsRunning ? _host.MobileTouchpad.MobileUrl : null;
+            if (_qrUrl != url)
+            {
+                _qrUrl = url;
+                _mobileQrImage = url is null ? null : MobileQrCode.CreateBitmap(url, 4);
+            }
         }
         catch (Exception exception)
         {
@@ -994,7 +1101,8 @@ public sealed class MainViewModel : ObservableObject
 
     private void OnMobileTouchpadStateChanged(object? sender, EventArgs e) => Dispatch(() =>
     {
-        RaiseMobileProperties();
+        RefreshMobileQr();
+        UpdatePanConnection();
         DisconnectMobileCommand.RaiseCanExecuteChanged();
         RefreshMobileCodeCommand.RaiseCanExecuteChanged();
         CopyMobileUrlCommand.RaiseCanExecuteChanged();
@@ -1011,6 +1119,17 @@ public sealed class MainViewModel : ObservableObject
     {
         OnPropertyChanged(nameof(MobileStatus));
         OnPropertyChanged(nameof(MobileUrl));
+        OnPropertyChanged(nameof(IsPanSelected));
+        OnPropertyChanged(nameof(IsLanSelected));
+        OnPropertyChanged(nameof(CanSelectNetwork));
+        OnPropertyChanged(nameof(NetworkLabel));
+        OnPropertyChanged(nameof(MobileNetworkState));
+        OnPropertyChanged(nameof(MobileAuthState));
+        OnPropertyChanged(nameof(NetworkGuide));
+        OnPropertyChanged(nameof(PanHelpVisibility));
+        OnPropertyChanged(nameof(DisconnectPanVisibility));
+        OnPropertyChanged(nameof(RefreshNetworkLabel));
+        OnPropertyChanged(nameof(QrHint));
         OnPropertyChanged(nameof(MobilePairingCode));
         OnPropertyChanged(nameof(MobileDeviceText));
         SendMobileTextCommand.RaiseCanExecuteChanged();
@@ -1146,6 +1265,7 @@ public sealed class MainViewModel : ObservableObject
         }
         else
         {
+            device.LinkName = connection.Device.LinkName;
             device.State = ConnectionState.Connected;
         }
 

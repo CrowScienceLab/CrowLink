@@ -44,6 +44,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         _viewModel = viewModel;
         DataContext = viewModel;
+        MobileChatHost.Content = new MobileChatView(viewModel.MobileChat);
         SourceInitialized += OnSourceInitialized;
         Closed += OnClosed;
         _viewModel.TransferCompleted += OnTransferCompleted;
@@ -101,7 +102,24 @@ public partial class MainWindow : Window
     private void OpenHelpButton_Click(object sender, RoutedEventArgs e)
     {
         var helpWindow = new HelpWindow(_viewModel.IsSkyTheme) { Owner = this };
-        helpWindow.ShowDialog();
+        if (helpWindow.ShowDialog() == true) StartBluetooth();
+    }
+
+    private void BluetoothHelp_Click(object sender, RoutedEventArgs e)
+    {
+        if (new BluetoothGuideWindow(true) { Owner = this }.ShowDialog() == true) StartBluetooth();
+    }
+
+    private void BluetoothGuide_Click(object sender, RoutedEventArgs e)
+    {
+        if (new BluetoothGuideWindow { Owner = this }.ShowDialog() == true) StartBluetooth();
+    }
+
+    private void StartBluetooth()
+    {
+        if (_viewModel.CanSelectNetwork) _viewModel.IsPanSelected = true;
+        _viewModel.ShowMobileCommand.Execute(null);
+        ((System.Windows.Controls.TabControl)FindName("MobileTabs")).SelectedIndex = 0;
     }
 
     private void ToggleMaximized() => WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
@@ -117,6 +135,7 @@ public partial class MainWindow : Window
 
     private void OnClosed(object? sender, EventArgs e)
     {
+        _viewModel.CancelPanConnection();
         _viewModel.TransferCompleted -= OnTransferCompleted;
         _transferToast?.Close();
         var handle = new WindowInteropHelper(this).Handle;

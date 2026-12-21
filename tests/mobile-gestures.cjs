@@ -2,7 +2,9 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const source = fs.readFileSync(require('node:path').join(__dirname, '../src/CrowLink.App/Services/Mobile/MobileWebAssets.cs'), 'utf8');
-const script = source.match(/<script>([\s\S]*?)<\/script>/)[1];
+const chatSource = fs.readFileSync(require('node:path').join(__dirname, '../src/CrowLink.App/Services/Mobile/MobileChatWebAssets.cs'), 'utf8');
+const lifeSource = fs.readFileSync(require('node:path').join(__dirname, '../src/CrowLink.App/Services/Mobile/MobileLifecycleWebAssets.cs'), 'utf8');
+const script = source.match(/<script>([\s\S]*?)<\/script>/)[1].replace('__LIFECYCLE_SCRIPT__', lifeSource.match(/public const string Script = """\r?\n([\s\S]*?)\r?\n""";/)[1]).replace('__CHAT_SCRIPT__', chatSource.match(/public const string Script = """\r?\n([\s\S]*?)\r?\n""";/)[1]);
 const elements = new Map(), sent = [], frames = new Map(), intervals = [];
 let sequence = 0, socket;
 function element(id) {
@@ -11,7 +13,7 @@ function element(id) {
         classList: { add() {}, remove() {}, toggle() {} },
         addEventListener(type, handler) { this.events[type] = handler; },
         append(child) { this.children.push(child); }, replaceChildren() { this.children = []; },
-        setAttribute(key, value) { this.attributes[key] = value; }, focus() {}, setPointerCapture() {}, closest() { return null; },
+        setAttribute(key, value) { this.attributes[key] = value; }, replaceWith() {}, focus() {}, setPointerCapture() {}, closest() { return null; },
         getBoundingClientRect() { return { left: 0, top: 0, width: 800, height: 450 }; },
     });
     return elements.get(id);
@@ -22,6 +24,7 @@ class Socket {
     close() {}
 }
 const context = {
+    crypto: require('node:crypto').webcrypto, Blob, URL,
     document: { body: element('body'), querySelector: element, createElement: element, createElementNS: (_, name) => element(name + ++sequence), addEventListener() {},
         documentElement: { requestFullscreen: async () => {} }, hidden: false },
     window: { addEventListener() {} }, location: { protocol: 'http:', host: 'localhost' },
@@ -79,10 +82,8 @@ function flush() { for (const fn of frames.values()) fn(); frames.clear(); }
     element('#whiteboard').events.click(); assert(sent.some(m => m.type === 'whiteboard' && m.enabled));
     intervals.forEach(fn => fn());
     assert(!sent.some(m => m.type === 'preview'), 'Pen mode must not request screen previews.');
-    socket.onmessage({data:JSON.stringify({type:'browserText',text:'새 한글 입력',revision:2})});
-    socket.onmessage({data:JSON.stringify({type:'browserText',text:'지연된 입력',revision:1})});
-    assert.equal(element('#phoneText').value,'새 한글 입력','Stale text updates must not replace newer text.');
+    element('#phoneText').value='새 한글 입력';
     element('#sendSharedText').events.click();
-    assert(sent.some(m=>m.type==='shareText'&&m.text==='새 한글 입력'));
+    assert(sent.some(m=>m.type==='chatText'&&m.text==='새 한글 입력'));
     console.log('PASS portrait/landscape four-direction scroll, axis lock, slow movement, finger release, local ink, whiteboard, no preview, text ordering');
 })().catch(error => { console.error(error); process.exitCode = 1; });

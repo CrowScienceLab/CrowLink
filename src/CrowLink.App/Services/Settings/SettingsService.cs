@@ -93,7 +93,8 @@ public sealed class SettingsService
         settings.MobileTouchpadPort = ValidatePort(settings.MobileTouchpadPort, 45102);
         if (settings.MobileTouchpadPort == settings.TcpPort || settings.MobileTouchpadPort == settings.DiscoveryPort)
         {
-            settings.MobileTouchpadPort = 45102;
+            settings.MobileTouchpadPort = new[] { 45102, 45103, 45104 }
+                .First(port => port != settings.TcpPort && port != settings.DiscoveryPort);
         }
 
         settings.MobileSensitivity = double.IsFinite(settings.MobileSensitivity)

@@ -10,6 +10,7 @@ public sealed class DeviceInfo : ObservableObject
     private int _tcpPort;
     private DateTimeOffset _lastSeen;
     private ConnectionState _state;
+    private string _linkName = "LAN";
 
     public DeviceInfo(Guid id, string name, IPAddress address, int tcpPort, DateTimeOffset lastSeen, DeviceType type = DeviceType.Pc)
     {
@@ -24,6 +25,11 @@ public sealed class DeviceInfo : ObservableObject
 
     public Guid Id { get; }
     public DeviceType Type { get; }
+    public string LinkName
+    {
+        get => _linkName;
+        set { if (SetProperty(ref _linkName, value)) OnPropertyChanged(nameof(StatusText)); }
+    }
 
     public string Name
     {
@@ -65,7 +71,7 @@ public sealed class DeviceInfo : ObservableObject
     {
         ConnectionState.Available => $"{Address} · 연결 가능",
         ConnectionState.Connecting => $"{Address} · 연결 중…",
-        ConnectionState.Connected => $"{Address} · 연결됨",
+        ConnectionState.Connected => $"{LinkName} · 연결됨",
         ConnectionState.Offline => $"{Address} · 오프라인",
         ConnectionState.Rejected => $"{Address} · 요청 거부됨",
         _ => $"{Address} · 연결 오류",

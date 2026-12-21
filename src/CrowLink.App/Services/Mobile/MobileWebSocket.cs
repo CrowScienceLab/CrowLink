@@ -15,10 +15,15 @@ internal sealed class MobileWebSocket(Stream stream) : IAsyncDisposable
         IReadOnlyDictionary<string, string> headers,
         CancellationToken cancellationToken)
     {
-        if (!headers.TryGetValue("Sec-WebSocket-Key", out var key) || string.IsNullOrWhiteSpace(key))
+        if (!headers.TryGetValue("Sec-WebSocket-Key", out var key) || string.IsNullOrWhiteSpace(key) ||
+            !headers.TryGetValue("Sec-WebSocket-Version", out var version) || version != "13" ||
+            !headers.TryGetValue("Upgrade", out var upgrade) || !upgrade.Equals("websocket", StringComparison.OrdinalIgnoreCase) ||
+            !headers.TryGetValue("Connection", out var connection) || !connection.Split(',').Any(part => part.Trim().Equals("Upgrade", StringComparison.OrdinalIgnoreCase)))
         {
             return null;
         }
+        Span<byte> decodedKey = stackalloc byte[32];
+        if (!Convert.TryFromBase64String(key.Trim(), decodedKey, out var keyLength) || keyLength != 16) return null;
 
         var acceptBytes = SHA1.HashData(Encoding.ASCII.GetBytes(key.Trim() + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
         var response = "HTTP/1.1 101 Switching Protocols\r\n" +
@@ -31,11 +36,15 @@ internal sealed class MobileWebSocket(Stream stream) : IAsyncDisposable
 
     public async Task<string?> ReceiveTextAsync(CancellationToken cancellationToken, int maximumPayloadBytes = MaximumPayloadBytes)
     {
+        using var message = new MemoryStream();
+        var fragmented = false;
+        var dataFrames = 0;
         while (true)
         {
             var header = new byte[2];
             if (!await ReadExactlyOrEndAsync(header, cancellationToken).ConfigureAwait(false))
             {
+                if (fragmented) throw new EndOfStreamException("Incomplete fragmented WebSocket message.");
                 return null;
             }
 
@@ -43,10 +52,14 @@ internal sealed class MobileWebSocket(Stream stream) : IAsyncDisposable
             var opcode = header[0] & 0x0F;
             var masked = (header[1] & 0x80) != 0;
             ulong length = (uint)(header[1] & 0x7F);
-            if (!final || !masked)
+            if (!masked || (header[0] & 0x70) != 0)
             {
-                throw new InvalidDataException("Fragmented or unmasked WebSocket frame.");
+                throw new InvalidDataException("Unmasked or reserved WebSocket frame.");
             }
+            var control = opcode >= 8;
+            if ((control && (!final || opcode is not (8 or 9 or 10))) ||
+                (!control && (opcode is not (0 or 1) || (opcode == 0 && !fragmented) || (opcode == 1 && fragmented))))
+                throw new InvalidDataException("Invalid WebSocket fragment sequence or control frame.");
 
             if (length == 126)
             {
@@ -61,7 +74,8 @@ internal sealed class MobileWebSocket(Stream stream) : IAsyncDisposable
                 length = BinaryPrimitives.ReadUInt64BigEndian(extended);
             }
 
-            if (length > (ulong)maximumPayloadBytes)
+            if ((control && (length > 125 || (opcode == 8 && length == 1))) ||
+                (!control && (length > (ulong)maximumPayloadBytes || length + (ulong)message.Length > (ulong)maximumPayloadBytes || ++dataFrames > 4096)))
             {
                 throw new InvalidDataException("WebSocket frame is too large.");
             }
@@ -78,7 +92,11 @@ internal sealed class MobileWebSocket(Stream stream) : IAsyncDisposable
             switch (opcode)
             {
                 case 0x1:
-                    return Encoding.UTF8.GetString(payload);
+                case 0x0:
+                    message.Write(payload);
+                    if (final) return new UTF8Encoding(false, true).GetString(message.GetBuffer(), 0, (int)message.Length);
+                    fragmented = true;
+                    break;
                 case 0x8:
                     await SendFrameAsync(0x8, payload, cancellationToken).ConfigureAwait(false);
                     return null;
